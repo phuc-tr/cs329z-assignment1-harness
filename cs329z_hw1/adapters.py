@@ -40,10 +40,13 @@ from cs329z_hw1.types import (
     ToolSpec,
 )
 
+from cs329z_hw1.pipelines.prompts import PRIORITY_PROMPT
+
 # ======================================================================
 # Part 1: LLM pipelines
 # ======================================================================
 
+import json
 
 def run_priority(email: Email, lm: LMCallable) -> dict:
     """Problem (priority).
@@ -61,7 +64,36 @@ def run_priority(email: Email, lm: LMCallable) -> dict:
     * The function does not raise and does not modify ``email``.
     * Live: at least 85% agreement with tests/fixtures/priority_gold.json.
     """
-    raise NotImplementedError
+    valid_labels = ["urgent", "normal", "ignore", "unknown"]
+    msgs = [
+        {
+            "role": "system",
+            "content": PRIORITY_PROMPT
+        },
+        {
+            "role": "user",
+            "content": email["body"]
+        }
+    ]
+    
+    reply = lm(msgs)
+
+    try:
+        reply_json = json.loads(reply)
+        category=reply_json["category"]
+        reason=reply_json["reason"]
+    except:
+        category="unknown"
+        reason="None" or reply
+        for valid_label in valid_labels:
+            if valid_label in str.lower(reply):
+                category = valid_label
+                break
+
+    return {
+        "category": category,
+        "reason": reason
+    }
 
 
 def run_daily_digest(emails: list[Email], lm: LMCallable) -> str:
