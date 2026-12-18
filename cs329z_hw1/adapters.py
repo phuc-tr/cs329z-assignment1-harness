@@ -120,7 +120,28 @@ def run_daily_digest(emails: list[Email], lm: LMCallable) -> str:
       site that email is about; it contains no term listed for the gold
       ignore emails.
     """
-    raise NotImplementedError
+    email_str = ""
+    for email in emails:
+        priority = run_priority(email, lm)
+        category = priority["category"]
+        if category != "ignore":
+            email_str += f"Category: {category}\n"
+            email_str += email["subject"] +';'+ email["body"]
+    
+    msgs = [
+        {
+            "role": "user",
+            "content": "Generate a daily digest for these emails. Generate at most 300 words."\
+            "You must name every urgent email, include the company, project, or site named."
+        },
+        {
+            "role": "user",
+            "content": email_str
+        }
+    ]
+
+    reply = lm(msgs)
+    return reply
 
 
 def run_bm25_build(docs: list[str]) -> Any:
