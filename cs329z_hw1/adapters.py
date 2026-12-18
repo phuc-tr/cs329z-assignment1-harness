@@ -80,15 +80,24 @@ def run_priority(email: Email, lm: LMCallable) -> dict:
 
     try:
         reply_json = json.loads(reply)
-        category=reply_json["category"]
-        reason=reply_json["reason"]
+        category = str(reply_json["category"]).strip().lower()
+        reason = reply_json.get("reason", "")
+        if category not in ("urgent", "normal", "ignore"):
+            category = "unknown"
     except:
         category="unknown"
-        reason="None" or reply
+        reason = ""
         for valid_label in valid_labels:
             if valid_label in str.lower(reply):
                 category = valid_label
                 break
+
+    reason = reason.strip() if isinstance(reason, str) else ""
+    if not reason:
+        if category == "unknown":
+            reason = "The model's reply stated no label."
+        else:
+            reason = reply.strip()[:200]
 
     return {
         "category": category,
