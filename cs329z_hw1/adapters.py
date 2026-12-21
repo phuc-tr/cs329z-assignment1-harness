@@ -141,7 +141,7 @@ def run_daily_digest(emails: list[Email], lm: LMCallable) -> str:
     ]
 
     reply = lm(msgs)
-    return reply
+    return ' '.join(reply.split()[:300])
 
 
 def run_bm25_build(docs: list[str]) -> Any:
