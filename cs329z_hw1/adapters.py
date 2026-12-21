@@ -238,7 +238,38 @@ def run_email_qa(
       contain an accepted answer, and the ``support`` of every correct
       answer includes at least one gold email.
     """
-    raise NotImplementedError
+    query = question
+    seen = []  # every email search returned during this call
+
+    for hop in range(3):  # hop budget: at most 3 searches
+        seen.extend(search(query, 5))
+
+        context = "\n\n".join(
+            f"id: {e['id']}\nfrom: {e['from']}\ndate: {e['date']}\n"
+            f"subject: {e['subject']}\n{e['body']}"
+            for e in seen
+        )
+        msgs = [
+            {
+                "role": "system",
+                "content": "You need to answer user's question by retrieving emails. If you have enough context"
+                " answer the question immediately. If need to look up more information, write the search query."
+                " If search query is needed, output in this format: [QUERY]<query>[QUERY]"
+            },
+            {
+                "role": "user",
+                "content": f"[QUESTION]{question}[QUESTION]"
+                f"[CONTEXT]{context}[CONTEXT]"
+            }
+        ]
+        reply = lm(msgs)
+
+        if "[QUERY]" in reply:
+            query = reply.split("[QUERY]")[1].strip() or question
+            continue
+        return {"answer": reply, "support": [e["id"] for e in seen]}
+
+    return {"answer": None, "support": [e["id"] for e in seen]}
 
 
 # ======================================================================
