@@ -154,7 +154,21 @@ def run_bm25_build(docs: list[str]) -> Any:
     back to ``run_bm25_search``. The index over the archive must build in
     under 15 seconds.
     """
-    raise NotImplementedError
+    from collections import Counter
+
+    from cs329z_hw1.tokenizer import tokenize
+
+    postings: dict[str, list[tuple[int, int]]] = {}  # term -> [(doc_id, tf), ...]
+    doc_len: list[int] = []
+    for doc_id, text in enumerate(docs):
+        tokens = tokenize(text)
+        doc_len.append(len(tokens))
+        for term, tf in Counter(tokens).items():
+            postings.setdefault(term, []).append((doc_id, tf))
+
+    n_docs = len(docs)
+    avgdl = sum(doc_len) / n_docs if n_docs else 0.0
+    return {"postings": postings, "doc_len": doc_len, "N": n_docs, "avgdl": avgdl}
 
 
 def run_bm25_search(index: Any, query: str, k: int) -> list[tuple[int, float]]:
@@ -175,7 +189,30 @@ def run_bm25_search(index: Any, query: str, k: int) -> list[tuple[int, float]]:
       query on average over the archive, and 2 ms for a term that occurs in
       3 of 200,000 documents.
     """
-    raise NotImplementedError
+    import heapq
+    import math
+
+    from cs329z_hw1.tokenizer import tokenize
+
+    k1, b = 1.5, 0.75
+    postings = index["postings"]
+    doc_len = index["doc_len"]
+    n_docs = index["N"]
+    avgdl = index["avgdl"] or 1.0  # every doc empty: no postings anyway, avoid / 0
+
+    scores: dict[int, float] = {}
+    for term in set(tokenize(query)):  # a repeated query term counts once
+        plist = postings.get(term)
+        if not plist:
+            continue
+        n = len(plist)  # document frequency
+        idf = math.log((n_docs - n + 0.5) / (n + 0.5) + 1)
+        for doc_id, tf in plist:
+            norm = k1 * (1 - b + b * doc_len[doc_id] / avgdl)
+            scores[doc_id] = scores.get(doc_id, 0.0) + idf * tf * (k1 + 1) / (tf + norm)
+
+    top = heapq.nsmallest(k, scores.items(), key=lambda item: (-item[1], item[0]))
+    return [(int(doc_id), float(score)) for doc_id, score in top]
 
 
 def run_email_qa(
