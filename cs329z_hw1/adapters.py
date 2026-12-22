@@ -346,7 +346,26 @@ def run_render_tools(schemas: list[dict]) -> str:
     this text, the model must write a correct call for at least 18 of the 20
     requests in tests/fixtures/agent_protocol_requests.json.
     """
-    raise NotImplementedError
+    return f"""You are provided with this list of tools. Try to use a tool to solve user requests.
+Tool list:
+{json.dumps(schemas, indent=2)}
+
+To call a tool, use this format:
+
+<tool_call>
+{{"name": "<tool name>", "args": {{<arguments>}}}}
+</tool_call>
+
+Examples:
+
+<tool_call>
+{{"name": "get_weather", "args": {{"city": "Paris"}}}}
+</tool_call>
+
+<tool_call>
+{{"name": "multiply", "args": {{"x": 3, "y": 4}}}}
+</tool_call>
+"""
 
 
 def run_parse_response(text: str) -> ParsedResponse:
@@ -366,7 +385,35 @@ def run_parse_response(text: str) -> ParsedResponse:
       is exactly the original call, never a different one. If the cut is
       inside the arguments, ``tool_call`` is None and ``error`` is set.
     """
-    raise NotImplementedError
+    OPEN = "<tool_call>"
+    CLOSE = "</tool_call>"
+    if OPEN not in text:
+        return ParsedResponse(text=text.strip())
+    before, _, after = text.partition(OPEN)
+
+    def fail(error: str) -> ParsedResponse:
+        return ParsedResponse(text=text.strip(), error=error)
+
+    after = after.lstrip()
+    try:
+        obj, end = json.JSONDecoder().raw_decode(after)
+    except (ValueError, RecursionError) as e:
+        return fail(f"The tool call is not valid JSON: {e}")
+
+    if not isinstance(obj, dict) or not isinstance(obj.get("name"), str) or not isinstance(obj.get("args"), dict):
+        return fail('The tool call must be a JSON object with a string "name" and an object "args"')
+
+    rest = after[end:].lstrip()
+    if not rest.startswith(CLOSE):
+        return fail(f"The tool call must end with {CLOSE}")
+    rest = rest[len(CLOSE):]
+    if OPEN in rest:
+        return fail("Only one tool call is allowed per reply")
+
+    return ParsedResponse(
+        text=(before + rest).strip(),
+        tool_call=ToolCall(obj["name"], obj["args"]),
+    )
 
 
 def run_format_tool_call(text: str, call: ToolCall) -> str:
@@ -385,7 +432,14 @@ def run_format_tool_call(text: str, call: ToolCall) -> str:
       complete call in your own format.
     * ``call`` is not modified.
     """
-    raise NotImplementedError
+    return f"""{text}
+<tool_call>
+{{
+    "name": "{call.name}",
+    "args": {json.dumps(call.args)}
+}}
+</tool_call>
+    """
 
 
 def run_agent_session(
