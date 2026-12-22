@@ -29,6 +29,8 @@ from __future__ import annotations
 
 from typing import Any, Callable, Optional
 
+import jsonschema
+
 from cs329z_hw1.types import (
     AgentConfig,
     DocWindow,
@@ -38,6 +40,8 @@ from cs329z_hw1.types import (
     SearchResult,
     ToolCall,
     ToolSpec,
+    ToolResult,
+    Status
 )
 
 from cs329z_hw1.pipelines.prompts import PRIORITY_PROMPT
@@ -275,7 +279,7 @@ def run_email_qa(
 # ======================================================================
 # Part 2: the Cardinal Agent
 # ======================================================================
-
+import dataclasses
 
 def run_tool_registry(tools: list[ToolSpec]) -> Any:
     """Problem (tool_registry).
@@ -301,7 +305,36 @@ def run_tool_registry(tools: list[ToolSpec]) -> Any:
       ``fn(**args)``: status "ok", ``content == str(return value)``.
     * The registry keeps working after any of these outcomes.
     """
-    raise NotImplementedError
+    class ToolRegistry:
+        def __init__(self, tools):
+            self.tools = []
+            for tool in tools:
+                self.tools.append({
+                    'name': tool.name,
+                    'description': tool.description,
+                    'parameters': tool.parameters
+                })
+        def schemas(self):
+            return self.tools
+        def validate(self, name: str, args: dict):
+            for tool in tools:
+                if tool.name == name:
+                    try:
+                        jsonschema.validate(args, tool.parameters)
+                    except jsonschema.ValidationError as e:
+                        return ToolResult("invalid_args", e.message)
+                    return None
+            return ToolResult("unknown_tool", f"Unknown tool: {name!r}")
+        def execute(self, name: str, args: dict):
+            error = self.validate(name, args)
+            if error is not None:
+                return error
+            tool = next(t for t in tools if t.name == name)
+            try:
+                return ToolResult("ok", str(tool.fn(**args)))
+            except Exception as e:
+                return ToolResult("tool_error", f"{type(e).__name__}: {e}")
+    return ToolRegistry(tools)
 
 
 def run_render_tools(schemas: list[dict]) -> str:

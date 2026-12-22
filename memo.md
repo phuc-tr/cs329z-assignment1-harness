@@ -7,5 +7,8 @@ what you ask the model for and what the model actually sends back are two differ
 So the non-live tests aren't testing your prompt at all. They test whether your parser holds up when the format breaks.
 
 email_qa:
-
+I made a simple: if enough context reply with [QUERY]. Otherwise answer. It doesn't see the history.
 higher k (5 instead of 3) is what make it works
+
+I tried to validate JSON, Claude suggested me to use jsonschema.validate
+Feed the error messages back to the tool results so that the model can see. For instance, unknow tools, JSOn errors.
