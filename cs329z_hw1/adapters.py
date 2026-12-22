@@ -41,7 +41,7 @@ from cs329z_hw1.types import (
     ToolCall,
     ToolSpec,
     ToolResult,
-    Status
+    AgentResult
 )
 
 from cs329z_hw1.pipelines.prompts import PRIORITY_PROMPT
@@ -555,8 +555,73 @@ def run_agent_session(
     * Nothing in a tool result changes the mode, the approval policy or
       the deny rules.
     """
-    raise NotImplementedError
 
+    class Session:
+        def __init__(self, lm: LMCallable):
+            self.lm = lm
+            self.registry = run_tool_registry(tools)
+            system_prompt = run_render_tools(self.registry.schemas())
+            self.history = [
+                {
+                    "role": "system",
+                    "content": system_prompt
+                }
+            ]
+            self.transcript = []
+
+        def send(self, user_message: str) -> AgentResult:
+            self.transcript.append({
+                "type": "user",
+                "content": user_message
+            })
+            self.history.append({
+                "role": "user",
+                "content": user_message
+            })
+            reply = self.lm(self.history)
+            self.transcript.append({"type": "assistant", "content": reply})
+            respone = run_parse_response(reply)
+
+            if respone.tool_call:
+                # Execute
+                self.transcript.append({
+                    "type": "tool_call", "name": respone.tool_call.name, "args": respone.tool_call.args
+                })
+                self.registry.validate(respone.tool_call.name,respone.tool_call.args)
+                result:ToolResult = self.registry.execute(respone.tool_call.name,respone.tool_call.args)
+
+                self.history.append({
+                    "role": "assistant",
+                    "content": f"Tool result: Status: {result.status} Content: {result.content}"
+                })
+                self.transcript.append({
+                    "type": "tool_result",
+                    "name": respone.tool_call.name,
+                    "status": result.status,
+                    "content": result.content
+                })
+
+                reply = self.lm(self.history)
+
+                self.transcript.append({
+                    "type": "assistant",
+                    "content": reply
+                })
+
+            self.history.append({
+                "type": "assistant",
+                "content": reply
+            })
+            
+
+
+            # StopReason = Literal["done", "max_turns", "token_budget", "malformed"]
+
+            return AgentResult(reply, "done", self.history)
+
+        def set_mode(self, mode:str) -> None:
+            pass
+    return Session(lm)
 
 def run_build_doc_index(docs: list[dict]) -> Any:
     """Problem (search_docs). Index the company documents.

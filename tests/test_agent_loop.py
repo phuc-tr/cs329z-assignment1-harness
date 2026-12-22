@@ -148,6 +148,7 @@ def test_first_model_call_has_the_tools_and_the_user_message(scripted):
     send(session, "A message with the marker QX-7719.")
 
     messages = lm.calls[0]
+    print(lm.calls)
     missing = [name for name in TOOL_NAMES if name not in messages[0]["content"]]
     assert not missing, (
         f"the first message of the first model call does not mention these tools: "
