@@ -12,3 +12,9 @@ higher k (5 instead of 3) is what make it works
 
 I tried to validate JSON, Claude suggested me to use jsonschema.validate
 Feed the error messages back to the tool results so that the model can see. For instance, unknow tools, JSOn errors.
+
+There are many ways to stop the agent loop:
+- Max turns
+- 3 malformed respones in a row
+- Budget
+- None should raise Exception

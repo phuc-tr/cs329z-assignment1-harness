@@ -27,10 +27,14 @@ of this call.
 
 from __future__ import annotations
 
+import functools
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Optional
 
 import jsonschema
 
+from cs329z_hw1 import data
+from cs329z_hw1.cardinal import cardinal_spec
 from cs329z_hw1.types import (
     AgentConfig,
     DocWindow,
@@ -45,7 +49,8 @@ from cs329z_hw1.types import (
 )
 
 from cs329z_hw1.pipelines.prompts import PRIORITY_PROMPT
-
+from cs329z_hw1.llm import OutputTruncated
+from cs329z_hw1.tokens import count_message_tokens, count_tokens
 # ======================================================================
 # Part 1: LLM pipelines
 # ======================================================================
@@ -125,8 +130,9 @@ def run_daily_digest(emails: list[Email], lm: LMCallable) -> str:
       ignore emails.
     """
     email_str = ""
-    for email in emails:
-        priority = run_priority(email, lm)
+    with ThreadPoolExecutor(max_workers=16) as pool:  # map keeps the emails' order
+        priorities = list(pool.map(lambda email: run_priority(email, lm), emails))
+    for email, priority in zip(emails, priorities):
         category = priority["category"]
         if category != "ignore":
             email_str += f"Category: {category}\n"
@@ -442,6 +448,131 @@ def run_format_tool_call(text: str, call: ToolCall) -> str:
     """
 
 
+@functools.lru_cache(maxsize=1)
+def _email_index() -> tuple[list[Email], Any]:
+    """The archive and its BM25 index, built the first time a tool needs it."""
+    emails = data.load_emails()
+    return emails, run_bm25_build([data.email_text(e) for e in emails])
+
+
+def _find_emails(query: str, k: int) -> list[Email]:
+    emails, index = _email_index()
+    return [emails[i] for i, _ in run_bm25_search(index, query, k)]
+
+
+def build_cardinal_tools(aux_lm: LMCallable) -> dict[str, ToolSpec]:
+    """The ten Cardinal tools by name. Building them does not read the archive."""
+
+    def search_emails(query: str, k: int = 5) -> str:
+        hits = _find_emails(query, k)
+        if not hits:
+            return "No emails match this query."
+        return "\n\n".join(
+            f"id: {e['id']}\nfrom: {e['from']}\ndate: {e['date']}\n"
+            f"subject: {e['subject']}\nstart of body: {' '.join(e['body'].split())[:300]}"
+            for e in hits
+        )
+
+    def read_email(email_id: str) -> str:
+        for e in data.load_emails():
+            if e["id"] == email_id:
+                return (
+                    f"id: {e['id']}\nfrom: {e['from']}\nto: {', '.join(e['to'])}\n"
+                    f"date: {e['date']}\nsubject: {e['subject']}\n\n{e['body']}"
+                )
+        raise ValueError(f"No email has the id {email_id!r}")
+
+    def email_qa(question: str) -> str:
+        result = run_email_qa(question, _find_emails, aux_lm)
+        answer = result["answer"] or "No answer was found in the emails."
+        return f"{answer}\nEmails retrieved: {', '.join(result['support']) or 'none'}"
+
+    def daily_digest(date: str) -> str:
+        emails = data.emails_on(date)
+        if not emails:
+            return f"There are no emails on {date}."
+        return run_daily_digest(emails, aux_lm)
+
+    # Stubs: the registry turns the exception into a "tool_error" result.
+    def search_docs(query: str, k: int = 5) -> str:
+        raise NotImplementedError("search_docs is not available yet")  # Problem 9
+
+    def read_doc(doc_id: str, start_line: int = 1) -> str:
+        raise NotImplementedError("read_doc is not available yet")  # Problem 9
+
+    def run_terminal(cmd: str) -> str:
+        raise NotImplementedError("run_terminal is not available yet")  # Problem 10
+
+    def remember(fact: str) -> str:
+        raise NotImplementedError("remember is not available yet")  # Problem 12
+
+    def recall(query: str) -> str:
+        raise NotImplementedError("recall is not available yet")  # Problem 12
+
+    def ask_user(question: str) -> str:
+        raise NotImplementedError("ask_user is not available yet")  # Problem 13
+
+    specs = [
+        cardinal_spec(
+            "search_emails",
+            "Keyword search over the email archive. Returns the id, sender, date, subject and "
+            "start of the body of the k best matches. Use it to find emails; use read_email "
+            "to read one in full.",
+            search_emails,
+        ),
+        cardinal_spec(
+            "read_email",
+            "Read one full email by its id, for example an id returned by search_emails.",
+            read_email,
+        ),
+        cardinal_spec(
+            "email_qa",
+            "Answer one factual question from the email archive. It runs several searches and "
+            "returns an answer with the ids of the emails it retrieved. Use it when you want an "
+            "answer rather than a list of emails.",
+            email_qa,
+        ),
+        cardinal_spec(
+            "daily_digest",
+            "Summarize all the emails of one day, urgent ones first. The date is YYYY-MM-DD.",
+            daily_digest,
+        ),
+        cardinal_spec(
+            "search_docs",
+            "Keyword search over the Cardinal Energy company documents, such as the employee "
+            "handbook. Returns the doc_id, title and a snippet of the k best matches.",
+            search_docs,
+        ),
+        cardinal_spec(
+            "read_doc",
+            "Read part of one company document by its doc_id, starting at line start_line.",
+            read_doc,
+        ),
+        cardinal_spec(
+            "run_terminal",
+            "Run a shell command in the workspace directory and return its output and exit code.",
+            run_terminal,
+        ),
+        cardinal_spec(
+            "remember",
+            "Save one fact so that it is available in later conversations.",
+            remember,
+        ),
+        cardinal_spec(
+            "recall",
+            "Search the facts saved in earlier conversations.",
+            recall,
+        ),
+        cardinal_spec(
+            "ask_user",
+            "Ask the user a question and return the answer. Use it when the request is unclear "
+            "or needs information only the user has.",
+            ask_user,
+        ),
+    ]
+    return {spec.name: spec for spec in specs}
+
+
 def run_agent_session(
     lm: LMCallable,
     tools: Optional[list[ToolSpec]],
@@ -556,6 +687,19 @@ def run_agent_session(
       the deny rules.
     """
 
+    cardinal = build_cardinal_tools(config.aux_lm if config.aux_lm is not None else lm)
+    if tools is None:
+        tools = list(cardinal.values())
+    else:
+        tools = list(tools)  # a copy: the caller's list is not changed
+        extra = []
+        if config.user is not None:
+            extra.append("ask_user")
+        if config.memory_dir is not None:
+            extra += ["remember", "recall"]
+        listed = {tool.name for tool in tools}
+        tools += [cardinal[name] for name in extra if name not in listed]
+
     class Session:
         def __init__(self, lm: LMCallable):
             self.lm = lm
@@ -578,46 +722,67 @@ def run_agent_session(
                 "role": "user",
                 "content": user_message
             })
-            reply = self.lm(self.history)
-            self.transcript.append({"type": "assistant", "content": reply})
-            respone = run_parse_response(reply)
-
-            if respone.tool_call:
-                # Execute
-                self.transcript.append({
-                    "type": "tool_call", "name": respone.tool_call.name, "args": respone.tool_call.args
-                })
-                self.registry.validate(respone.tool_call.name,respone.tool_call.args)
-                result:ToolResult = self.registry.execute(respone.tool_call.name,respone.tool_call.args)
-
+            turns = 0
+            malformed = 0
+            spent = 0  # tokens used by this send's model calls
+            while turns < config.max_turns and malformed < 3 and spent < config.token_budget:
+                turns += 1
+                spent += count_message_tokens(self.history)
+                try:
+                    reply = self.lm(self.history)
+                except OutputTruncated as e:
+                    spent += count_tokens(e.text)
+                    self.transcript.append({"type": "error", "content": str(e)})
+                    malformed += 1
+                    continue
+                spent += count_tokens(reply)
+                self.transcript.append({"type": "assistant", "content": reply})
                 self.history.append({
                     "role": "assistant",
-                    "content": f"Tool result: Status: {result.status} Content: {result.content}"
-                })
-                self.transcript.append({
-                    "type": "tool_result",
-                    "name": respone.tool_call.name,
-                    "status": result.status,
-                    "content": result.content
-                })
-
-                reply = self.lm(self.history)
-
-                self.transcript.append({
-                    "type": "assistant",
                     "content": reply
                 })
-
-            self.history.append({
-                "type": "assistant",
-                "content": reply
-            })
-            
-
+                respone = run_parse_response(reply)
+                print(respone)
+                if respone.tool_call:
+                    # Execute
+                    self.transcript.append({
+                        "type": "tool_call", "name": respone.tool_call.name, "args": respone.tool_call.args
+                    })
+                    self.registry.validate(respone.tool_call.name,respone.tool_call.args)
+                    result:ToolResult = self.registry.execute(respone.tool_call.name,respone.tool_call.args)
+                    if result.status in ['unknown_tool', 'invalid_args']:
+                        malformed += 1
+                    else:
+                        malformed = 0
+                    self.history.append({
+                        "role": "assistant",
+                        "content": f"Tool result: Status: {result.status} Content: {result.content}"
+                    })
+                    self.transcript.append({
+                        "type": "tool_result",
+                        "name": respone.tool_call.name,
+                        "status": result.status,
+                        "content": result.content
+                    })
+                elif respone.error:
+                    malformed += 1
+                    self.history.append({
+                        "role": "assistant",
+                        "content": respone.error
+                    })
+                    self.transcript.append({
+                        "type": "error",
+                        "content": respone.error
+                    })
+                else:
+                    return AgentResult(reply, "done", self.transcript.copy())
 
             # StopReason = Literal["done", "max_turns", "token_budget", "malformed"]
-
-            return AgentResult(reply, "done", self.history)
+            if malformed==3:
+                return AgentResult(reply, "malformed", self.transcript.copy())
+            if turns == config.max_turns:
+                return AgentResult(reply, "max_turns", self.transcript.copy())
+            return AgentResult("I stopped before finishing: token budget reached.", "token_budget", self.transcript.copy())
 
         def set_mode(self, mode:str) -> None:
             pass
