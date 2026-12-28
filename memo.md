@@ -18,3 +18,14 @@ There are many ways to stop the agent loop:
 - 3 malformed respones in a row
 - Budget
 - None should raise Exception
+
+search_docs: 7 of 20, then passing
+- Problem: the model said "I'll look that up" but called no tool.
+- Count: 7 of 8 correct when it searched, 0 of 12 when it didn't. So search was fine.
+- Fix: a system prompt saying who the agent is and when to use tools.
+
+Who decided:
+- Me: "I will / I need" examples (small help), one extra turn (failed, reverted), stepping back to look at the big picture.
+- Claude: the count and the system prompt that fixed it (I approved), extra rules (failed, reverted), and the problem 8 and 9 code and design.
+
+Claude's view: the system prompt was probably the main fix, but it is only one passing run. An "I'll look" or empty reply still counts as done.

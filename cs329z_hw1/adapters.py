@@ -356,7 +356,7 @@ def run_render_tools(schemas: list[dict]) -> str:
 Tool list:
 {json.dumps(schemas, indent=2)}
 
-To call a tool, use this format:
+These are not built-in tools. You call a tool by writing the call as plain text in your reply, and the program running you reads that text and executes it. Use this format:
 
 <tool_call>
 {{"name": "<tool name>", "args": {{<arguments>}}}}
@@ -364,10 +364,12 @@ To call a tool, use this format:
 
 Examples:
 
+I will check the weather in Paris.
 <tool_call>
 {{"name": "get_weather", "args": {{"city": "Paris"}}}}
 </tool_call>
 
+I need to multiply 3 by 4.
 <tool_call>
 {{"name": "multiply", "args": {{"x": 3, "y": 4}}}}
 </tool_call>
@@ -460,6 +462,12 @@ def _find_emails(query: str, k: int) -> list[Email]:
     return [emails[i] for i, _ in run_bm25_search(index, query, k)]
 
 
+@functools.lru_cache(maxsize=1)
+def _doc_index() -> Any:
+    """The company documents' index, built once and shared by both doc tools."""
+    return run_build_doc_index(data.load_docs())
+
+
 def build_cardinal_tools(aux_lm: LMCallable) -> dict[str, ToolSpec]:
     """The ten Cardinal tools by name. Building them does not read the archive."""
 
@@ -493,13 +501,24 @@ def build_cardinal_tools(aux_lm: LMCallable) -> dict[str, ToolSpec]:
             return f"There are no emails on {date}."
         return run_daily_digest(emails, aux_lm)
 
-    # Stubs: the registry turns the exception into a "tool_error" result.
     def search_docs(query: str, k: int = 5) -> str:
-        raise NotImplementedError("search_docs is not available yet")  # Problem 9
+        results = run_search_docs(_doc_index(), query, k)
+        if not results:
+            return "No document matches this query. Try other keywords."
+        return "\n\n".join(
+            f"doc_id: {r['doc_id']}\ntitle: {r['title']}\n"
+            f"start_line: {r['start_line']}\nsnippet: {r['snippet']}"
+            for r in results
+        )
 
     def read_doc(doc_id: str, start_line: int = 1) -> str:
-        raise NotImplementedError("read_doc is not available yet")  # Problem 9
+        w = run_read_doc(_doc_index(), doc_id, start_line)
+        header = f"{w['doc_id']}, lines {w['start_line']}-{w['end_line']} of {w['total_lines']}"
+        if w["end_line"] < w["total_lines"]:
+            header += f" (to continue, use start_line={w['end_line'] + 1})"
+        return f"{header}\n\n{w['text']}"
 
+    # Stubs: the registry turns the exception into a "tool_error" result.
     def run_terminal(cmd: str) -> str:
         raise NotImplementedError("run_terminal is not available yet")  # Problem 10
 
@@ -540,12 +559,15 @@ def build_cardinal_tools(aux_lm: LMCallable) -> dict[str, ToolSpec]:
         cardinal_spec(
             "search_docs",
             "Keyword search over the Cardinal Energy company documents, such as the employee "
-            "handbook. Returns the doc_id, title and a snippet of the k best matches.",
+            "handbook, policies and announcements. Returns the doc_id, title, start_line and a "
+            "snippet of the k best matches. Results are not sorted by date, and a later document "
+            "can change an older policy, so compare dates before you answer.",
             search_docs,
         ),
         cardinal_spec(
             "read_doc",
-            "Read part of one company document by its doc_id, starting at line start_line.",
+            "Read part of one company document. Use a doc_id and start_line from search_docs. The "
+            "first line of the result says which lines are shown and how to continue.",
             read_doc,
         ),
         cardinal_spec(
@@ -571,6 +593,13 @@ def build_cardinal_tools(aux_lm: LMCallable) -> dict[str, ToolSpec]:
         ),
     ]
     return {spec.name: spec for spec in specs}
+
+
+# Who the agent is and when to use tools. run_render_tools says how to call them.
+AGENT_PROMPT = """You are the Cardinal Agent, an assistant for employees of Cardinal Energy.
+You can search the company's documents and emails with the tools below, and you do have access to them.
+Questions about the company, its policies, products or people must be answered from a tool result, not from memory.
+When a question needs information you don't have yet, write the tool call in that same reply."""
 
 
 def run_agent_session(
@@ -704,7 +733,7 @@ def run_agent_session(
         def __init__(self, lm: LMCallable):
             self.lm = lm
             self.registry = run_tool_registry(tools)
-            system_prompt = run_render_tools(self.registry.schemas())
+            system_prompt = AGENT_PROMPT + "\n\n" + run_render_tools(self.registry.schemas())
             self.history = [
                 {
                     "role": "system",
@@ -798,7 +827,43 @@ def run_build_doc_index(docs: list[dict]) -> Any:
     it to both; your ``search_docs`` and ``read_doc`` tools should build it
     the first time a tool needs it and share it.
     """
-    raise NotImplementedError
+    max_tokens = 150  # a chunk is small enough to be shown whole as a snippet
+    chunks = []  # chunk i is BM25 document i
+    lines_by_doc = {}
+
+    for doc in docs:
+        lines = doc["text"].splitlines()
+        lines_by_doc[doc["doc_id"]] = lines
+
+        current: list[str] = []  # lines of the chunk being filled
+        start_line = 1
+
+        def save_chunk():
+            if current:
+                chunks.append({
+                    "doc_id": doc["doc_id"],
+                    "title": doc["title"],
+                    "start_line": start_line,
+                    "text": "\n".join(current).rstrip(),
+                })
+
+        for number, line in enumerate(lines, start=1):
+            too_big = count_tokens("\n".join(current + [line])) > max_tokens
+            if line.startswith("#") or too_big:  # new section, or no room left
+                save_chunk()
+                current = []
+            if not current:
+                if not line.strip():
+                    continue  # do not start a chunk with a blank line
+                start_line = number
+            current.append(line)
+        save_chunk()
+
+    return {
+        "bm25": run_bm25_build([chunk["text"] for chunk in chunks]),
+        "chunks": chunks,
+        "lines": lines_by_doc,
+    }
 
 
 def run_search_docs(index: Any, query: str, k: int = 5) -> list[SearchResult]:
@@ -815,7 +880,16 @@ def run_search_docs(index: Any, query: str, k: int = 5) -> list[SearchResult]:
       document and its snippet contains the word.
     * The same call returns the same results every time.
     """
-    raise NotImplementedError
+    results = []
+    for i, _score in run_bm25_search(index["bm25"], query, k):
+        chunk = index["chunks"][i]  # BM25 document i is chunk i
+        results.append({
+            "doc_id": chunk["doc_id"],
+            "title": chunk["title"],
+            "snippet": chunk["text"][:600],  # 150 tokens, at 4 characters per token
+            "start_line": chunk["start_line"],  # where read_doc can start reading
+        })
+    return results
 
 
 def run_read_doc(index: Any, doc_id: str, start_line: int = 1) -> DocWindow:
@@ -834,4 +908,26 @@ def run_read_doc(index: Any, doc_id: str, start_line: int = 1) -> DocWindow:
     * An unknown ``doc_id``, or a ``start_line`` outside
       ``1..total_lines``, raises ValueError or LookupError.
     """
-    raise NotImplementedError
+    max_tokens = 1000  # below the 1500 limit, so that several reads fit in a conversation
+
+    if doc_id not in index["lines"]:
+        raise ValueError(f"No document has the doc_id {doc_id!r}")
+    lines = index["lines"][doc_id]
+    if not 1 <= start_line <= len(lines):
+        raise ValueError(f"start_line must be between 1 and {len(lines)}, got {start_line}")
+
+    end_line = start_line  # always return at least one line
+    while end_line < len(lines):
+        # lines[a - 1 : b] is lines a..b, counted from 1
+        longer = "\n".join(lines[start_line - 1 : end_line + 1])
+        if count_tokens(longer) > max_tokens:
+            break
+        end_line += 1
+
+    return {
+        "doc_id": doc_id,
+        "start_line": start_line,
+        "end_line": end_line,
+        "total_lines": len(lines),
+        "text": "\n".join(lines[start_line - 1 : end_line]),
+    }
