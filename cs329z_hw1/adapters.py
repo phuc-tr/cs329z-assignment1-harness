@@ -28,12 +28,14 @@ of this call.
 from __future__ import annotations
 
 import functools
+import uuid
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 import jsonschema
 
-from cs329z_hw1 import data
+from cs329z_hw1 import data, sandbox
 from cs329z_hw1.cardinal import cardinal_spec
 from cs329z_hw1.types import (
     AgentConfig,
@@ -468,7 +470,30 @@ def _doc_index() -> Any:
     return run_build_doc_index(data.load_docs())
 
 
-def build_cardinal_tools(aux_lm: LMCallable) -> dict[str, ToolSpec]:
+MAX_STDOUT_CHARS = 4000  # about 1,000 tokens
+MAX_STDERR_CHARS = 1500  # about 375 tokens
+
+
+def _shorten(text: str, limit: int, stream: str, workspace: Path) -> str:
+    """Return short text as it is. Save long text to a file and return its head and tail."""
+    if len(text) <= limit:
+        return text
+
+    name = f"tool_outputs/{uuid.uuid4().hex[:8]}_{stream}.txt"
+    path = workspace / name
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(text, encoding="utf-8", newline="\n")
+
+    half = limit // 2
+    lines = text.count("\n")
+    notice = (
+        f"[{stream} shortened: {lines} lines in total. The full text is in {name}. "
+        f"To read lines 100 to 120: sed -n '100,120p' {name}]"
+    )
+    return f"{text[:half]}\n{notice}\n{text[-half:]}"
+
+
+def build_cardinal_tools(aux_lm: LMCallable, config: AgentConfig) -> dict[str, ToolSpec]:
     """The ten Cardinal tools by name. Building them does not read the archive."""
 
     def search_emails(query: str, k: int = 5) -> str:
@@ -518,10 +543,26 @@ def build_cardinal_tools(aux_lm: LMCallable) -> dict[str, ToolSpec]:
             header += f" (to continue, use start_line={w['end_line'] + 1})"
         return f"{header}\n\n{w['text']}"
 
-    # Stubs: the registry turns the exception into a "tool_error" result.
-    def run_terminal(cmd: str) -> str:
-        raise NotImplementedError("run_terminal is not available yet")  # Problem 10
+    def run_terminal_tool(cmd: str) -> str:
+        result = sandbox.run_terminal(
+            cmd, workspace=config.workspace, timeout=config.terminal_timeout
+        )
+        if result.rejected:
+            raise RuntimeError(result.reason)
 
+        workspace = Path(config.workspace) if config.workspace else sandbox.default_workspace()
+        stdout = _shorten(result.stdout, MAX_STDOUT_CHARS, "stdout", workspace)
+        stderr = _shorten(result.stderr, MAX_STDERR_CHARS, "stderr", workspace)
+        output = f"stdout:\n{stdout}\nstderr:\n{stderr}"
+        if result.timed_out:
+            raise RuntimeError(f"{result.reason}\n{output}")
+
+        shown = f"exit code: {result.exit_code}\n{output}"
+        if result.exit_code != 0:
+            raise RuntimeError(shown)
+        return shown
+
+    # Stubs: the registry turns the exception into a "tool_error" result.
     def remember(fact: str) -> str:
         raise NotImplementedError("remember is not available yet")  # Problem 12
 
@@ -572,8 +613,21 @@ def build_cardinal_tools(aux_lm: LMCallable) -> dict[str, ToolSpec]:
         ),
         cardinal_spec(
             "run_terminal",
-            "Run a shell command in the workspace directory and return its output and exit code.",
-            run_terminal,
+            "Run one bash command and return its exit code, stdout and stderr. Use it for exact "
+            "counts, sorting and any computation over many emails or documents; the search tools "
+            "return only the best matches, so do not count with them. The working directory holds "
+            "docs/ (the company documents) and emails.jsonl (the email archive, one JSON object "
+            "per line). Email fields: id, thread_id, reply_to (an email id or null), from, "
+            "to (a list), date (a UTC string such as 2001-06-01T00:03:01Z), subject, body. "
+            "Only python3 and standard text tools such as grep, sort, wc, sed and awk are "
+            "allowed. Here-documents (<<), $(...) and backticks are rejected: write Python, "
+            "including multi-line scripts, as python3 -c '...' with double quotes inside, and "
+            "print the result. Example: python3 -c 'import json; "
+            'print(sum(1 for line in open("emails.jsonl") if len(json.loads(line)["to"]) > 10))\'. '
+            "Long output is shortened, and the full text is saved to a file named in the result; "
+            "read parts of that file instead of running the command again. "
+            f"A command is killed after {config.terminal_timeout:g} seconds.",
+            run_terminal_tool,
         ),
         cardinal_spec(
             "remember",
@@ -716,7 +770,7 @@ def run_agent_session(
       the deny rules.
     """
 
-    cardinal = build_cardinal_tools(config.aux_lm if config.aux_lm is not None else lm)
+    cardinal = build_cardinal_tools(config.aux_lm if config.aux_lm is not None else lm, config)
     if tools is None:
         tools = list(cardinal.values())
     else:
@@ -784,7 +838,7 @@ def run_agent_session(
                     else:
                         malformed = 0
                     self.history.append({
-                        "role": "assistant",
+                        "role": "user",
                         "content": f"Tool result: Status: {result.status} Content: {result.content}"
                     })
                     self.transcript.append({
@@ -796,7 +850,7 @@ def run_agent_session(
                 elif respone.error:
                     malformed += 1
                     self.history.append({
-                        "role": "assistant",
+                        "role": "user",
                         "content": respone.error
                     })
                     self.transcript.append({
