@@ -52,7 +52,7 @@ from cs329z_hw1.types import (
 
 from cs329z_hw1.pipelines.prompts import PRIORITY_PROMPT
 from cs329z_hw1.llm import OutputTruncated
-from cs329z_hw1.tokens import count_message_tokens, count_tokens
+from cs329z_hw1.tokens import CHARS_PER_TOKEN, MESSAGE_OVERHEAD, count_message_tokens, count_tokens
 # ======================================================================
 # Part 1: LLM pipelines
 # ======================================================================
@@ -655,6 +655,15 @@ You can search the company's documents and emails with the tools below, and you 
 Questions about the company, its policies, products or people must be answered from a tool result, not from memory.
 When a question needs information you don't have yet, write the tool call in that same reply."""
 
+DROPPED_RESULT = "Tool result: (dropped to save space; call the tool again if you need it)"
+
+SUMMARY_PROMPT = """Summarize the conversation below so that an assistant can continue it without seeing it.
+Start with every constraint, preference, number, name and date the user stated, in the user's exact values.
+Then list what was done, what was found, and what is still open.
+Copy over everything from an earlier summary that still applies. Use at most 250 words.
+
+"""
+
 
 def run_agent_session(
     lm: LMCallable,
@@ -796,6 +805,33 @@ def run_agent_session(
             ]
             self.transcript = []
 
+        def compact(self, current: dict) -> None:
+            """Shorten the history to fit config.context_budget. ``current`` is the
+            user message being worked on; it and the newest message are kept as they are."""
+            budget = config.context_budget
+            # Step 1: drop old tool results, oldest first.
+            for m in self.history[1:-1]:
+                if count_message_tokens(self.history) <= budget:
+                    return
+                if m is not current and m["content"].startswith("Tool result: "):
+                    m["content"] = DROPPED_RESULT
+            if count_message_tokens(self.history) <= budget:
+                return
+
+            # Step 2: replace everything else with a summary.
+            system, newest = self.history[0], self.history[-1]
+            old = [m for m in self.history[1:-1] if m is not current]
+            text = "\n\n".join(f"{m['role']}: {m['content']}" for m in old)
+            prompt = (SUMMARY_PROMPT + text)[:(budget - MESSAGE_OVERHEAD) * CHARS_PER_TOKEN]
+            try:
+                summary = (config.aux_lm or lm)([{"role": "user", "content": prompt}])
+            except OutputTruncated as e:
+                summary = e.text or text
+            kept = [current] if newest is current else [current, newest]
+            room = budget - count_message_tokens([system] + kept) - MESSAGE_OVERHEAD
+            summary = f"Summary of the earlier conversation:\n{summary}"[:max(room, 0) * CHARS_PER_TOKEN]
+            self.history = [system, {"role": "user", "content": summary}] + kept
+
         def send(self, user_message: str) -> AgentResult:
             self.transcript.append({
                 "type": "user",
@@ -805,11 +841,16 @@ def run_agent_session(
                 "role": "user",
                 "content": user_message
             })
+            current = self.history[-1]
+            # One tool result may use half of what the system prompt and user message leave.
+            free = config.context_budget - count_message_tokens([self.history[0], current])
+            max_result_chars = max(free, 0) // 2 * CHARS_PER_TOKEN
             turns = 0
             malformed = 0
             spent = 0  # tokens used by this send's model calls
             while turns < config.max_turns and malformed < 3 and spent < config.token_budget:
                 turns += 1
+                self.compact(current)
                 spent += count_message_tokens(self.history)
                 try:
                     reply = self.lm(self.history)
@@ -837,6 +878,8 @@ def run_agent_session(
                         malformed += 1
                     else:
                         malformed = 0
+                    if len(result.content) > max_result_chars:
+                        result.content = result.content[:max_result_chars] + "\n[cut: the result was too long]"
                     self.history.append({
                         "role": "user",
                         "content": f"Tool result: Status: {result.status} Content: {result.content}"
